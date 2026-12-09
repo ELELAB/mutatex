@@ -1,5 +1,7 @@
 #!/bin/bash
 
+python3 "$(dirname "$0")/test_ddg2replicates.py" || exit $?
+
 export BASEDIR="../foldxsuite5/basic"
 export MUTLIST=$BASEDIR"/mutation_list.txt"
 export PDB=$BASEDIR"/2klz_1.pdb"

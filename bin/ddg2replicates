@@ -1,5 +1,21 @@
 #!/usr/bin/env python3
-"""Extract per-repeat stability DDGs from a MutateX mutations archive."""
+
+#    Copyright (C) 2026 MutateX contributors
+#
+#    This program is free software: you can redistribute it and/or modify
+#    it under the terms of the GNU General Public License as published by
+#    the Free Software Foundation, either version 3 of the License, or
+#    (at your option) any later version.
+#
+#    This program is distributed in the hope that it will be useful,
+#    but WITHOUT ANY WARRANTY; without even the implied warranty of
+#    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#    GNU General Public License for more details.
+#
+#    You should have received a copy of the GNU General Public License
+#    along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+"""Export per-repeat FoldX stability DDGs from Dif_*.fxout (BuildModel)."""
 
 import argparse
 import csv
@@ -42,6 +58,7 @@ def read_requested_mutations(path):
 
 def read_run_files(archive_path, groups):
     runs = defaultdict(dict)
+    available_groups = set()
     # Stream the archive once. Read only the metadata and difference tables
     # needed for the requested residue groups.
     with tarfile.open(archive_path, "r|*") as archive:
@@ -50,9 +67,8 @@ def read_run_files(archive_path, groups):
                 continue
             path = PurePosixPath(member.name)
             group = tuple(sorted(path.parent.name.split("_")))
-            if group not in groups:
-                continue
             if path.name.startswith("Dif_") and path.suffix == ".fxout":
+                available_groups.add(group)
                 kind = "dif"
             elif path.name == "individual_list.txt":
                 kind = "mutations"
@@ -60,12 +76,14 @@ def read_run_files(archive_path, groups):
                 kind = "log"
             else:
                 continue
+            if group not in groups:
+                continue
             files = runs[path.parent]
             if kind in files:
                 raise ValueError(f"{path.parent}: multiple {kind} files")
             with archive.extractfile(member) as stream:
                 files[kind] = stream.read().decode("utf-8")
-    return runs
+    return runs, available_groups
 
 
 def read_mutation_order(files, run):
@@ -117,8 +135,25 @@ def read_difference_table(text, run, mutation_count):
     return repeats
 
 
+def missing_mutation_message(mutation, label, groups):
+    if len(mutation) != 1:
+        return label
+
+    part = mutation[0]
+    residue, mutant = part[:-1], part[-1]
+    hints = []
+    for group in sorted(groups):
+        if residue in group and len(group) > 1:
+            suggested = ",".join(member + mutant for member in group)
+            hints.append(f"{residue} is part of {'_'.join(group)}; request {suggested}")
+        elif any(member[0] + member[2:] == residue for member in group):
+            suggested = ",".join(member + mutant for member in group)
+            hints.append(f"if you omitted the chain ID, request {suggested}")
+    return f"{label} ({'; '.join(hints)})" if hints else label
+
+
 def collect_repeats(archive_path, requested):
-    runs = read_run_files(archive_path, {residue_group(mutation) for mutation in requested})
+    runs, available_groups = read_run_files(archive_path, {residue_group(mutation) for mutation in requested})
     results = defaultdict(dict)
     for run, files in sorted(runs.items()):
         if "dif" not in files:
@@ -132,7 +167,8 @@ def collect_repeats(archive_path, requested):
                     raise ValueError(f"{run}: duplicate results for {requested[mutation]} in model {model}")
                 results[mutation][model] = table[index]
 
-    missing = [label for mutation, label in requested.items() if mutation not in results]
+    missing = [missing_mutation_message(mutation, label, available_groups)
+               for mutation, label in requested.items() if mutation not in results]
     if missing:
         raise ValueError(f"requested mutations not found in the archive: {', '.join(missing)}")
     for mutation, label in requested.items():
@@ -148,10 +184,14 @@ def write_tsv(stream, rows):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Repeat indices are 0-based (0–4 for five FoldX runs). "
+               "Interface and binding energies are outside this command's scope.",
+    )
     parser.add_argument("archive", type=Path, help="MutateX mutations.tar.gz")
     parser.add_argument("-L", "--interest-mutation-list", type=Path, required=True,
-                        help="Chain-aware FoldX labels, one mutation per line (e.g. AA56G)")
+                        help="Chain-aware FoldX labels, one mutation per line (e.g. AA56G or AA56G,AB56G for a coupled scan)")
     parser.add_argument("-o", "--output", type=Path, help="Output TSV (default: standard output)")
     args = parser.parse_args()
     try:
