@@ -15,7 +15,7 @@
 #    You should have received a copy of the GNU General Public License
 #    along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-"""Export per-repeat FoldX stability DDGs from Dif_*.fxout (BuildModel)."""
+"""Export per-repeat FoldX DDGs from a MutateX mutations archive."""
 
 import argparse
 import csv
@@ -56,7 +56,7 @@ def read_requested_mutations(path):
     return mutations
 
 
-def read_run_files(archive_path, groups):
+def read_run_files(archive_path, groups, energy):
     runs = defaultdict(dict)
     available_groups = set()
     # Stream the archive once. Read only the metadata and difference tables
@@ -70,6 +70,9 @@ def read_run_files(archive_path, groups):
             if path.name.startswith("Dif_") and path.suffix == ".fxout":
                 available_groups.add(group)
                 kind = "dif"
+            elif energy == "binding" and path.name.startswith("Summary_") and path.name.endswith("_AC.fxout"):
+                available_groups.add(group)
+                kind = path.name
             elif path.name == "individual_list.txt":
                 kind = "mutations"
             elif path.name == "MutateFoldXRun.log":
@@ -125,6 +128,11 @@ def read_difference_table(text, run, mutation_count):
             raise ValueError(f"{run}: invalid or duplicate DDG for mutation {mutation_index}, repeat {repeat}")
         repeats[mutation_index][repeat] = ddg
 
+    validate_repeat_indices(repeats, run, mutation_count)
+    return repeats
+
+
+def validate_repeat_indices(repeats, run, mutation_count):
     if set(repeats) != set(range(1, mutation_count + 1)):
         raise ValueError(f"{run}: FoldX indices do not match the recorded mutation order")
     expected = set(repeats[1])
@@ -132,7 +140,79 @@ def read_difference_table(text, run, mutation_count):
         set(values) != expected for values in repeats.values()
     ):
         raise ValueError(f"{run}: missing or inconsistent FoldX repeat indices")
-    return repeats
+
+
+def read_interface_summary(text, filename, run):
+    structure = filename.removeprefix("Summary_").removesuffix("_AC.fxout")
+    is_wild_type = structure.startswith("WT_")
+    indices = RESULT_NAME.fullmatch(structure.removeprefix("WT_"))
+    if not indices:
+        raise ValueError(f"{run}: cannot read FoldX mutation and repeat indices in {filename}")
+    mutation, repeat = map(int, indices.groups())
+
+    lines = iter(text.splitlines())
+    columns = None
+    for line in lines:
+        if line.startswith("Pdb\t"):
+            columns = line.rstrip().split("\t")
+            break
+    required = ("Pdb", "Group1", "Group2", "Interaction Energy")
+    if columns is None or any(column not in columns for column in required):
+        raise ValueError(f"{run}: missing interface-summary columns in {filename}")
+    pdb, group1, group2, interaction = (columns.index(column) for column in required)
+
+    values = {}
+    for line in lines:
+        if not line.strip():
+            continue
+        row = line.split("\t")
+        if (len(row) <= max(pdb, group1, group2, interaction)
+                or PurePosixPath(row[pdb].strip()).stem != structure):
+            raise ValueError(f"{run}: invalid PDB row in {filename}")
+        interface = tuple(sorted((row[group1].strip(), row[group2].strip())))
+        if not all(interface) or interface in values:
+            raise ValueError(f"{run}: missing or duplicate interface in {filename}")
+        try:
+            value = float(row[interaction])
+        except ValueError as exc:
+            raise ValueError(f"{run}: invalid interaction energy in {filename}") from exc
+        if not math.isfinite(value):
+            raise ValueError(f"{run}: non-finite interaction energy in {filename}")
+        values[interface] = value
+    if not values:
+        raise ValueError(f"{run}: no interface rows in {filename}")
+    return mutation, repeat, is_wild_type, values
+
+
+def read_binding_table(files, run, mutation_count):
+    pairs = defaultdict(dict)
+    for filename, text in files.items():
+        if not filename.startswith("Summary_"):
+            continue
+        mutation, repeat, is_wild_type, values = read_interface_summary(text, filename, run)
+        pair = pairs[mutation, repeat]
+        if is_wild_type in pair:
+            raise ValueError(f"{run}: duplicate binding summary for mutation {mutation}, repeat {repeat}")
+        pair[is_wild_type] = values
+    if not pairs:
+        raise ValueError(f"{run}: no AnalyseComplex summaries; binding requires an archive from a binding scan")
+
+    results = defaultdict(dict)
+    for (mutation, repeat), pair in pairs.items():
+        if len(pair) != 2:
+            missing = "wild-type" if True not in pair else "mutant"
+            raise ValueError(f"{run}: missing {missing} binding summary for mutation {mutation}, repeat {repeat}")
+        wild_type, mutant = pair[True], pair[False]
+        if wild_type.keys() != mutant.keys():
+            raise ValueError(f"{run}: interface mismatch for mutation {mutation}, repeat {repeat}")
+        results[mutation][repeat] = {interface: mutant[interface] - wild_type[interface]
+                                     for interface in mutant}
+    validate_repeat_indices(results, run, mutation_count)
+    if "dif" in files:
+        stability = read_difference_table(files["dif"], run, mutation_count)
+        if any(results[index].keys() != stability[index].keys() for index in stability):
+            raise ValueError(f"{run}: binding repeat indices do not match Dif_*.fxout")
+    return results
 
 
 def missing_mutation_message(mutation, label, groups):
@@ -152,15 +232,19 @@ def missing_mutation_message(mutation, label, groups):
     return f"{label} ({'; '.join(hints)})" if hints else label
 
 
-def collect_repeats(archive_path, requested):
-    runs, available_groups = read_run_files(archive_path, {residue_group(mutation) for mutation in requested})
+def collect_repeats(archive_path, requested, energy):
+    groups = {residue_group(mutation) for mutation in requested}
+    runs, available_groups = read_run_files(archive_path, groups, energy)
     results = defaultdict(dict)
     for run, files in sorted(runs.items()):
-        if "dif" not in files:
-            raise ValueError(f"{run}: missing Dif_*.fxout file")
         model = run.parent.name
         order = read_mutation_order(files, run)
-        table = read_difference_table(files["dif"], run, len(order))
+        if energy == "binding":
+            table = read_binding_table(files, run, len(order))
+        else:
+            if "dif" not in files:
+                raise ValueError(f"{run}: missing Dif_*.fxout file")
+            table = read_difference_table(files["dif"], run, len(order))
         for index, mutation in enumerate(order, 1):
             if mutation in requested:
                 if model in results[mutation]:
@@ -173,37 +257,45 @@ def collect_repeats(archive_path, requested):
         raise ValueError(f"requested mutations not found in the archive: {', '.join(missing)}")
     for mutation, label in requested.items():
         for model, repeats in results[mutation].items():
-            for repeat, ddg in sorted(repeats.items()):
-                yield label, model, repeat, ddg
+            for repeat, value in sorted(repeats.items()):
+                if energy == "binding":
+                    for interface, ddg in sorted(value.items()):
+                        yield label, model, repeat, "-".join(interface), ddg
+                else:
+                    yield label, model, repeat, value
 
 
-def write_tsv(stream, rows):
+def write_tsv(stream, rows, energy):
     writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
-    writer.writerow(("mutation", "model", "repeat", "ddg_kcal_mol"))
+    columns = ["mutation", "model", "repeat"]
+    if energy == "binding":
+        columns.append("interface")
+    writer.writerow([*columns, "ddg_kcal_mol"])
     writer.writerows(rows)
 
 
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Repeat indices are 0-based (0–4 for five FoldX runs). "
-               "Interface and binding energies are outside this command's scope.",
+        epilog="Repeat indices are 0-based (0–4 for five FoldX runs).",
     )
     parser.add_argument("archive", type=Path, help="MutateX mutations.tar.gz")
     parser.add_argument("-L", "--interest-mutation-list", type=Path, required=True,
                         help="Chain-aware FoldX labels, one mutation per line (e.g. AA56G or AA56G,AB56G for a coupled scan)")
+    parser.add_argument("--energy", choices=("stability", "binding"), default="stability",
+                        help="DDG type (default: stability). Binding requires AnalyseComplex summaries.")
     parser.add_argument("-o", "--output", type=Path, help="Output TSV (default: standard output)")
     args = parser.parse_args()
     try:
         requested = read_requested_mutations(args.interest_mutation_list)
-        rows = list(collect_repeats(args.archive, requested))
+        rows = list(collect_repeats(args.archive, requested, args.energy))
         if args.output is None:
-            write_tsv(sys.stdout, rows)
+            write_tsv(sys.stdout, rows, args.energy)
         else:
             if args.output.resolve() in {args.archive.resolve(), args.interest_mutation_list.resolve()}:
                 raise ValueError("the output path must differ from the input paths")
             with args.output.open("w", newline="") as stream:
-                write_tsv(stream, rows)
+                write_tsv(stream, rows, args.energy)
     except (OSError, EOFError, ValueError, tarfile.TarError) as exc:
         parser.exit(1, f"ddg2replicates: {exc}\n")
 
