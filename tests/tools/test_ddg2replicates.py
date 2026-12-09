@@ -112,6 +112,18 @@ class ReplicateExportTest(unittest.TestCase):
             [("0", "A-B", 4.0), ("0", "A-C", 5.0), ("1", "A-B", 5.0), ("1", "A-C", 5.0)],
         )
 
+    def test_binding_rounds_subtraction_artifacts(self):
+        files = self.binding_files()
+        filename = "mutations/model_0/KA139/Summary_model_0_2_0_AC.fxout"
+        files[filename] = files[filename].replace(
+            "\t-6\n", "\t-10.00553\n"
+        ).replace("\t0\n", "\t-4.9999999999999\n")
+        self.write_archive(files)
+        result = self.run_export("KA139G", "--energy", "binding")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = list(csv.DictReader(io.StringIO(result.stdout), delimiter="\t"))
+        self.assertEqual([row["ddg_kcal_mol"] for row in rows[:2]], ["-0.00553", "0.0"])
+
     def test_binding_rejects_missing_partner_and_mismatched_interface(self):
         filename = "mutations/model_0/KA139/Summary_WT_model_0_2_1_AC.fxout"
         for missing in (True, False):

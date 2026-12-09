@@ -205,8 +205,10 @@ def read_binding_table(files, run, mutation_count):
         wild_type, mutant = pair[True], pair[False]
         if wild_type.keys() != mutant.keys():
             raise ValueError(f"{run}: interface mismatch for mutation {mutation}, repeat {repeat}")
-        results[mutation][repeat] = {interface: mutant[interface] - wild_type[interface]
-                                     for interface in mutant}
+        results[mutation][repeat] = {
+            interface: round(mutant_energy - wild_type[interface], 6)
+            for interface, mutant_energy in mutant.items()
+        }
     validate_repeat_indices(results, run, mutation_count)
     if "dif" in files:
         stability = read_difference_table(files["dif"], run, mutation_count)
