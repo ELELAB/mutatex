@@ -20,3 +20,17 @@ Please refer to INSTALL file for installation instructions, and to the manual
 for in-depth documentation. All scripts can be run with the -h flags which
 prints a comprehensive help message
 
+## Exporting individual FoldX repeats
+
+Use `ddg2replicates` to export stability DDGs from a MutateX
+`mutations.tar.gz` archive. Put one chain-aware FoldX mutation per line in
+`selected.txt`, for example `AA56G` for Ala56 to Gly in chain A. Use a
+comma-separated line for a simultaneous mutation across chains.
+
+```bash
+ddg2replicates mutations.tar.gz -L selected.txt -o repeats.tsv
+```
+
+The TSV contains the mutation, structural model, original FoldX repeat index,
+and DDG in kcal/mol. The archive must retain `Dif_*.fxout` and either
+`individual_list.txt` or the mutation order in `MutateFoldXRun.log`.
