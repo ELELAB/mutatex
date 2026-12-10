@@ -38,6 +38,9 @@ class ReplicateExportTest(unittest.TestCase):
             ),
             "mutations/model_1/A112/individual_list.txt": "A112G;\n",
         }
+        self.write_archive(files)
+
+    def write_archive(self, files):
         with tarfile.open(self.archive, "w:gz") as archive:
             for name, value in files.items():
                 data = value.encode()
@@ -45,11 +48,11 @@ class ReplicateExportTest(unittest.TestCase):
                 member.size = len(data)
                 archive.addfile(member, io.BytesIO(data))
 
-    def run_export(self, label):
+    def run_export(self, label, *options):
         selected = self.root / "selected.txt"
         selected.write_text(label + "\n")
         return subprocess.run(
-            [sys.executable, COMMAND, self.archive, "-L", selected],
+            [sys.executable, COMMAND, self.archive, "-L", selected, *options],
             capture_output=True, text=True,
         )
 
@@ -79,6 +82,64 @@ class ReplicateExportTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         row, = csv.DictReader(io.StringIO(result.stdout), delimiter="\t")
         self.assertEqual(row["ddg_kcal_mol"], "2.0")
+
+
+    def binding_files(self):
+        prefix = "mutations/model_0/KA139"
+        files = {f"{prefix}/individual_list.txt": "KA139Y;\nKA139G;\n"}
+        header = "Pdb\tGroup1\tGroup2\tInteraction Energy\n"
+        for index in (1, 2):
+            for repeat in (0, 1):
+                mutant = f"model_0_{index}_{repeat}"
+                wild_type = f"WT_{mutant}"
+                files[f"{prefix}/Summary_{mutant}_AC.fxout"] = (
+                    header + f"./{mutant}.pdb\tB\tA\t{-8 + index + repeat}\n"
+                    f"./{mutant}.pdb\tC\tA\t{-2 + index}\n"
+                )
+                files[f"{prefix}/Summary_{wild_type}_AC.fxout"] = (
+                    header + f"./{wild_type}.pdb\tA\tC\t-5\n"
+                    f"./{wild_type}.pdb\tA\tB\t-10\n"
+                )
+        return files
+
+    def test_binding_pairs_by_mutation_repeat_and_interface(self):
+        self.write_archive(self.binding_files())
+        result = self.run_export("KA139G", "--energy", "binding")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = list(csv.DictReader(io.StringIO(result.stdout), delimiter="\t"))
+        self.assertEqual(
+            [(row["repeat"], row["interface"], float(row["ddg_kcal_mol"])) for row in rows],
+            [("0", "A-B", 4.0), ("0", "A-C", 5.0), ("1", "A-B", 5.0), ("1", "A-C", 5.0)],
+        )
+
+    def test_binding_rounds_subtraction_artifacts(self):
+        files = self.binding_files()
+        filename = "mutations/model_0/KA139/Summary_model_0_2_0_AC.fxout"
+        files[filename] = files[filename].replace(
+            "\t-6\n", "\t-10.00553\n"
+        ).replace("\t0\n", "\t-4.9999999999999\n")
+        self.write_archive(files)
+        result = self.run_export("KA139G", "--energy", "binding")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = list(csv.DictReader(io.StringIO(result.stdout), delimiter="\t"))
+        self.assertEqual([row["ddg_kcal_mol"] for row in rows[:2]], ["-0.00553", "0.0"])
+
+    def test_binding_rejects_missing_partner_and_mismatched_interface(self):
+        filename = "mutations/model_0/KA139/Summary_WT_model_0_2_1_AC.fxout"
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                files = self.binding_files()
+                if missing:
+                    del files[filename]
+                    expected = "missing wild-type binding summary for mutation 2, repeat 1"
+                else:
+                    files[filename] = files[filename].replace("\tA\tC\t", "\tA\tD\t")
+                    expected = "interface mismatch for mutation 2, repeat 1"
+                self.write_archive(files)
+                result = self.run_export("KA139G", "--energy", "binding")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+                self.assertFalse(result.stdout)
 
 
 if __name__ == "__main__":

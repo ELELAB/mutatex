@@ -33,6 +33,20 @@ ddg2replicates mutations.tar.gz -L selected.txt -o repeats.tsv
 ```
 
 The TSV contains the mutation, structural model, original 0-based FoldX repeat
-index (0–4 for five runs), and stability DDG in kcal/mol. Interface and binding
-energies are outside the scope of this command. The archive must retain `Dif_*.fxout` and either
+index (0–4 for five runs), and stability DDG in kcal/mol. Stability is the
+default. The archive must retain `Dif_*.fxout` and either
 `individual_list.txt` or the mutation order in `MutateFoldXRun.log`.
+
+To export binding DDGs, run the scan with `mutatex -B` (or `--binding-energy`)
+and use `-I` to supply the interface runfile template. Then run the exporter:
+
+```bash
+ddg2replicates mutations.tar.gz -L selected.txt --energy binding -o binding-repeats.tsv
+```
+
+Binding mode pairs the mutant and wild-type FoldX `Summary_*_AC.fxout` files
+and subtracts the wild-type interaction energy for each matched interface.
+Binding DDGs are rounded to six decimal places. The TSV includes an
+`interface` column, such as `A-B`, and reports every chain pair in the FoldX
+summaries for each repeat, including pairs without a mutated chain. Missing
+or ambiguous pairs produce an error.
