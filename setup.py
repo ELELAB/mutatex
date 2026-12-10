@@ -33,7 +33,8 @@ setup(
               'bin/ddg2histo',
               'bin/ddg2logo',
               'bin/ddg2pdb',
-              'bin/ddg2summary'],
+              'bin/ddg2summary',
+              'bin/ddg2replicates'],
 
     install_requires=[ 'biopython',
                        'matplotlib',

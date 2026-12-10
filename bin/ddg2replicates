@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+
+#    Copyright (C) 2026 MutateX contributors
+#
+#    This program is free software: you can redistribute it and/or modify
+#    it under the terms of the GNU General Public License as published by
+#    the Free Software Foundation, either version 3 of the License, or
+#    (at your option) any later version.
+#
+#    This program is distributed in the hope that it will be useful,
+#    but WITHOUT ANY WARRANTY; without even the implied warranty of
+#    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#    GNU General Public License for more details.
+#
+#    You should have received a copy of the GNU General Public License
+#    along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+"""Export per-repeat FoldX stability DDGs from Dif_*.fxout (BuildModel)."""
+
+import argparse
+import csv
+import math
+import re
+import sys
+import tarfile
+from collections import defaultdict
+from pathlib import Path, PurePosixPath
+
+
+MUTATION = r"[A-Za-z][A-Za-z0-9]-?[0-9]+[A-Za-z]"
+MUTATION_LINE = re.compile(rf"{MUTATION}(?:\s*,\s*{MUTATION})*")
+LOG_MUTATION = re.compile(rf"\s*Reading\s+({MUTATION_LINE.pattern});\s*")
+RESULT_NAME = re.compile(r".+_([0-9]+)_([0-9]+)(?:\.pdb)?", re.IGNORECASE)
+
+
+def mutation_key(line):
+    return tuple(sorted(part.strip() for part in line.split(",")))
+
+
+def residue_group(mutation):
+    return tuple(sorted(part[:-1] for part in mutation))
+
+
+def read_requested_mutations(path):
+    mutations = {}
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        label = line.removesuffix(";").rstrip()
+        if not MUTATION_LINE.fullmatch(label):
+            raise ValueError(f"{path}:{number}: expected a FoldX mutation such as AA56G")
+        mutations.setdefault(mutation_key(label), label)
+    if not mutations:
+        raise ValueError(f"{path}: no requested mutations")
+    return mutations
+
+
+def read_run_files(archive_path, groups):
+    runs = defaultdict(dict)
+    available_groups = set()
+    # Stream the archive once. Read only the metadata and difference tables
+    # needed for the requested residue groups.
+    with tarfile.open(archive_path, "r|*") as archive:
+        for member in archive:
+            if not member.isfile():
+                continue
+            path = PurePosixPath(member.name)
+            group = tuple(sorted(path.parent.name.split("_")))
+            if path.name.startswith("Dif_") and path.suffix == ".fxout":
+                available_groups.add(group)
+                kind = "dif"
+            elif path.name == "individual_list.txt":
+                kind = "mutations"
+            elif path.name == "MutateFoldXRun.log":
+                kind = "log"
+            else:
+                continue
+            if group not in groups:
+                continue
+            files = runs[path.parent]
+            if kind in files:
+                raise ValueError(f"{path.parent}: multiple {kind} files")
+            with archive.extractfile(member) as stream:
+                files[kind] = stream.read().decode("utf-8")
+    return runs, available_groups
+
+
+def read_mutation_order(files, run):
+    if "mutations" in files:
+        labels = [line.strip().removesuffix(";").rstrip()
+                  for line in files["mutations"].splitlines() if line.strip()]
+        if any(not MUTATION_LINE.fullmatch(label) for label in labels):
+            raise ValueError(f"{run}: invalid mutation in individual_list.txt")
+    else:
+        labels = [match[1] for line in files.get("log", "").splitlines()
+                  if (match := LOG_MUTATION.fullmatch(line))]
+    order = [mutation_key(label) for label in labels]
+    if not order or len(order) != len(set(order)):
+        raise ValueError(f"{run}: cannot establish an unambiguous mutation order")
+    group = tuple(sorted(run.name.split("_")))
+    if any(residue_group(mutation) != group for mutation in order):
+        raise ValueError(f"{run}: mutation order does not match the residue group")
+    return order
+
+
+def read_difference_table(text, run, mutation_count):
+    repeats = defaultdict(dict)
+    lines = iter(text.splitlines())
+    if not any(re.match(r"\s*Pdb\s+total energy(?:\s|$)", line, re.IGNORECASE) for line in lines):
+        raise ValueError(f"{run}: missing FoldX difference-table header")
+    for line in lines:
+        if not line.strip():
+            continue
+        fields = line.split("\t") if "\t" in line else line.split()
+        match = RESULT_NAME.fullmatch(fields[0].strip())
+        if not match or len(fields) < 2:
+            raise ValueError(f"{run}: cannot read FoldX mutation and repeat indices")
+        mutation_index, repeat = map(int, match.groups())
+        try:
+            ddg = float(fields[1])
+        except ValueError as exc:
+            raise ValueError(f"{run}: invalid stability DDG for mutation {mutation_index}, repeat {repeat}") from exc
+        if not math.isfinite(ddg) or repeat in repeats[mutation_index]:
+            raise ValueError(f"{run}: invalid or duplicate DDG for mutation {mutation_index}, repeat {repeat}")
+        repeats[mutation_index][repeat] = ddg
+
+    if set(repeats) != set(range(1, mutation_count + 1)):
+        raise ValueError(f"{run}: FoldX indices do not match the recorded mutation order")
+    expected = set(repeats[1])
+    if expected != set(range(min(expected), max(expected) + 1)) or any(
+        set(values) != expected for values in repeats.values()
+    ):
+        raise ValueError(f"{run}: missing or inconsistent FoldX repeat indices")
+    return repeats
+
+
+def missing_mutation_message(mutation, label, groups):
+    if len(mutation) != 1:
+        return label
+
+    part = mutation[0]
+    residue, mutant = part[:-1], part[-1]
+    hints = []
+    for group in sorted(groups):
+        if residue in group and len(group) > 1:
+            suggested = ",".join(member + mutant for member in group)
+            hints.append(f"{residue} is part of {'_'.join(group)}; request {suggested}")
+        elif any(member[0] + member[2:] == residue for member in group):
+            suggested = ",".join(member + mutant for member in group)
+            hints.append(f"if you omitted the chain ID, request {suggested}")
+    return f"{label} ({'; '.join(hints)})" if hints else label
+
+
+def collect_repeats(archive_path, requested):
+    runs, available_groups = read_run_files(archive_path, {residue_group(mutation) for mutation in requested})
+    results = defaultdict(dict)
+    for run, files in sorted(runs.items()):
+        if "dif" not in files:
+            raise ValueError(f"{run}: missing Dif_*.fxout file")
+        model = run.parent.name
+        order = read_mutation_order(files, run)
+        table = read_difference_table(files["dif"], run, len(order))
+        for index, mutation in enumerate(order, 1):
+            if mutation in requested:
+                if model in results[mutation]:
+                    raise ValueError(f"{run}: duplicate results for {requested[mutation]} in model {model}")
+                results[mutation][model] = table[index]
+
+    missing = [missing_mutation_message(mutation, label, available_groups)
+               for mutation, label in requested.items() if mutation not in results]
+    if missing:
+        raise ValueError(f"requested mutations not found in the archive: {', '.join(missing)}")
+    for mutation, label in requested.items():
+        for model, repeats in results[mutation].items():
+            for repeat, ddg in sorted(repeats.items()):
+                yield label, model, repeat, ddg
+
+
+def write_tsv(stream, rows):
+    writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+    writer.writerow(("mutation", "model", "repeat", "ddg_kcal_mol"))
+    writer.writerows(rows)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Repeat indices are 0-based (0–4 for five FoldX runs). "
+               "Interface and binding energies are outside this command's scope.",
+    )
+    parser.add_argument("archive", type=Path, help="MutateX mutations.tar.gz")
+    parser.add_argument("-L", "--interest-mutation-list", type=Path, required=True,
+                        help="Chain-aware FoldX labels, one mutation per line (e.g. AA56G or AA56G,AB56G for a coupled scan)")
+    parser.add_argument("-o", "--output", type=Path, help="Output TSV (default: standard output)")
+    args = parser.parse_args()
+    try:
+        requested = read_requested_mutations(args.interest_mutation_list)
+        rows = list(collect_repeats(args.archive, requested))
+        if args.output is None:
+            write_tsv(sys.stdout, rows)
+        else:
+            if args.output.resolve() in {args.archive.resolve(), args.interest_mutation_list.resolve()}:
+                raise ValueError("the output path must differ from the input paths")
+            with args.output.open("w", newline="") as stream:
+                write_tsv(stream, rows)
+    except (OSError, EOFError, ValueError, tarfile.TarError) as exc:
+        parser.exit(1, f"ddg2replicates: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
